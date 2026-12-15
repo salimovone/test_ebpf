@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/salimovone/Projects/test_ebpf/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

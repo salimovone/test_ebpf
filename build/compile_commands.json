@@ -1,0 +1,44 @@
+[
+{
+  "directory": "/home/salimovone/Projects/test_ebpf/build",
+  "command": "/usr/bin/clang -I/home/salimovone/Projects/test_ebpf/include -g -std=gnu11 -Wall -Wextra -o CMakeFiles/tracer.dir/src/main.c.o -c /home/salimovone/Projects/test_ebpf/src/main.c",
+  "file": "/home/salimovone/Projects/test_ebpf/src/main.c",
+  "output": "/home/salimovone/Projects/test_ebpf/build/CMakeFiles/tracer.dir/src/main.c.o"
+},
+{
+  "directory": "/home/salimovone/Projects/test_ebpf/build",
+  "command": "/usr/bin/clang -I/home/salimovone/Projects/test_ebpf/include -g -std=gnu11 -Wall -Wextra -o CMakeFiles/tracer.dir/src/loader.c.o -c /home/salimovone/Projects/test_ebpf/src/loader.c",
+  "file": "/home/salimovone/Projects/test_ebpf/src/loader.c",
+  "output": "/home/salimovone/Projects/test_ebpf/build/CMakeFiles/tracer.dir/src/loader.c.o"
+},
+{
+  "directory": "/home/salimovone/Projects/test_ebpf/build",
+  "command": "/usr/bin/clang -I/home/salimovone/Projects/test_ebpf/include -g -std=gnu11 -Wall -Wextra -o CMakeFiles/tracer.dir/src/dispatcher.c.o -c /home/salimovone/Projects/test_ebpf/src/dispatcher.c",
+  "file": "/home/salimovone/Projects/test_ebpf/src/dispatcher.c",
+  "output": "/home/salimovone/Projects/test_ebpf/build/CMakeFiles/tracer.dir/src/dispatcher.c.o"
+},
+{
+  "directory": "/home/salimovone/Projects/test_ebpf/build",
+  "command": "/usr/bin/clang -I/home/salimovone/Projects/test_ebpf/include -g -std=gnu11 -Wall -Wextra -o CMakeFiles/tracer.dir/src/handlers/print.c.o -c /home/salimovone/Projects/test_ebpf/src/handlers/print.c",
+  "file": "/home/salimovone/Projects/test_ebpf/src/handlers/print.c",
+  "output": "/home/salimovone/Projects/test_ebpf/build/CMakeFiles/tracer.dir/src/handlers/print.c.o"
+},
+{
+  "directory": "/home/salimovone/Projects/test_ebpf/build",
+  "command": "/usr/bin/clang -I/home/salimovone/Projects/test_ebpf/include -g -std=gnu11 -Wall -Wextra -o CMakeFiles/tracer.dir/src/handlers/process.c.o -c /home/salimovone/Projects/test_ebpf/src/handlers/process.c",
+  "file": "/home/salimovone/Projects/test_ebpf/src/handlers/process.c",
+  "output": "/home/salimovone/Projects/test_ebpf/build/CMakeFiles/tracer.dir/src/handlers/process.c.o"
+},
+{
+  "directory": "/home/salimovone/Projects/test_ebpf/build",
+  "command": "/usr/bin/clang -I/home/salimovone/Projects/test_ebpf/include -g -std=gnu11 -Wall -Wextra -o CMakeFiles/tracer.dir/src/handlers/thread.c.o -c /home/salimovone/Projects/test_ebpf/src/handlers/thread.c",
+  "file": "/home/salimovone/Projects/test_ebpf/src/handlers/thread.c",
+  "output": "/home/salimovone/Projects/test_ebpf/build/CMakeFiles/tracer.dir/src/handlers/thread.c.o"
+},
+{
+  "directory": "/home/salimovone/Projects/test_ebpf/build",
+  "command": "/usr/bin/clang -I/home/salimovone/Projects/test_ebpf/include -g -std=gnu11 -Wall -Wextra -o CMakeFiles/tracer.dir/src/handlers/file.c.o -c /home/salimovone/Projects/test_ebpf/src/handlers/file.c",
+  "file": "/home/salimovone/Projects/test_ebpf/src/handlers/file.c",
+  "output": "/home/salimovone/Projects/test_ebpf/build/CMakeFiles/tracer.dir/src/handlers/file.c.o"
+}
+]
