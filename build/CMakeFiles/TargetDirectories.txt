@@ -1,4 +1,0 @@
-/home/salimovone/Projects/test_ebpf/build/CMakeFiles/bpf_modules.dir
-/home/salimovone/Projects/test_ebpf/build/CMakeFiles/tracer.dir
-/home/salimovone/Projects/test_ebpf/build/CMakeFiles/edit_cache.dir
-/home/salimovone/Projects/test_ebpf/build/CMakeFiles/rebuild_cache.dir
