@@ -17,11 +17,12 @@ struct handler_entry {
 
 /* Yangi event qo'shsangiz — shu jadvalga bitta qator qo'shing */
 static const struct handler_entry HANDLERS[EVENT_MAX] = {
-    [EVENT_PROC_EXEC]    = { on_proc_exec,    sizeof(struct path_event) },
-    [EVENT_PROC_EXIT]    = { on_proc_exit,    sizeof(struct task_event) },
-    [EVENT_THREAD_START] = { on_thread_start, sizeof(struct task_event) },
-    [EVENT_THREAD_EXIT]  = { on_thread_exit,  sizeof(struct task_event) },
-    [EVENT_FILE_OPEN]    = { on_file_open,    sizeof(struct path_event) },
+    // [EVENT_PROC_EXEC]    = { on_proc_exec,    sizeof(struct path_event) },
+    // [EVENT_PROC_EXIT]    = { on_proc_exit,    sizeof(struct task_event) },
+    // [EVENT_THREAD_START] = { on_thread_start, sizeof(struct task_event) },
+    // [EVENT_THREAD_EXIT]  = { on_thread_exit,  sizeof(struct task_event) },
+    // [EVENT_FILE_OPEN]    = { on_file_open,    sizeof(struct path_event) },
+    [EVENT_FILE_IO]      = { on_file_io,      sizeof(FILE_IO) },
 };
 
 int dispatch_event(void *ctx, void *data, size_t size)

@@ -45,7 +45,6 @@ enum event_type {
     EVENT_PROC_EXIT,     /* process tugadi                       -> struct task_event */
     EVENT_THREAD_START,  /* yangi thread yaratildi               -> struct task_event */
     EVENT_THREAD_EXIT,   /* thread tugadi                        -> struct task_event */
-    EVENT_FILE_OPEN,     /* fayl ochildi                         -> struct path_event */
     EVENT_MAX            /* doim oxirida turadi: turlar soni */
 };
 
@@ -103,7 +102,6 @@ typedef struct {
     struct event_hdr hdr;          // type = EVENT_FILE
     struct task_info task;         // pid, tid, ppid, comm
     FileTracepoint op;             // qaysi syscall: FILE_OP_OPENAT, FILE_OP_UNLINKAT ...
-    __u32 action;                  // CRUD: CREATE / READ / UPDATE / DELETE / RENAME ...
     __s64 ret;                     // natija (>= 0 muvaffaqiyat, < 0 -errno)
     __s32 fd;                      // fd yoki dfd (bo'lmasa -1)
     __u32 flags;

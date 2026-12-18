@@ -25,6 +25,7 @@ void on_thread_exit(const void *data);
 
 /* file.c */
 void on_file_open(const void *data);
+void on_file_io(const void *data);
 
 /* print.c — barcha handlerlar uchun umumiy chiqarish */
 void print_event_prefix(const char *name, const struct event_hdr *hdr,

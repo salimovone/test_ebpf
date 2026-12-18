@@ -12,7 +12,9 @@ CompileFlags:
   Add:
     - --target=bpf
     - -D__TARGET_ARCH_x86
-    - -I/home/salimovone/Projects/test_ebpf/build   # vmlinux.h shu yerda yaratiladi
+    - -I/home/salimovone/Desktop/test_ebpf/build     # vmlinux.h
+    - -I/home/salimovone/Desktop/test_ebpf/include   # events.h, file_tracepoints.h
+    - -I/home/salimovone/Desktop/test_ebpf/bpf       # common.bpf.h
     - -Wno-missing-declarations
   Remove:
     - -Wall

@@ -1,1398 +1,728 @@
 /*
  * file.bpf.c — fayl operatsiyalari (CRUD) uchun syscall tracepoint'lari.
  *
- * Windows'dagi FileIOTraceData ga mos keladi.
+ * Windows'dagi FileIOTraceData ga (FILE_IO) mos keladi.
  *
- * Har bir syscall uchun ikkita hook bor, ikkalasi ham bitta qolipda:
+ * Har bir syscall uchun ikkita hook bor, ikkalasi ham FILE_OP() makrosidan hosil bo'ladi:
  *
  *   sys_enter_<nom> — syscall BOSHLANISHIDA
- *       1) is_target() — kuzatilayotgan process (yoki uning farzandi) emasmi? -> chiqamiz
- *       2) kerak bo'lsa yo'l satrini o'qiymiz (read_user_str)
- *       3) dbg() — muhim argumentlarni yozamiz
+ *       argumentlar (fd, flags, mode, offset, length) va yo'l(lar) file_op_ctx
+ *       ga yig'iladi va tid bo'yicha inflight_ops ga saqlanadi.
+ *       Yo'l ikki xil manbadan keladi:
+ *         op_path / op_target       — user-space satridan (path, xattr nomi ...)
+ *         op_fd_path / op_target_fd — fd bo'yicha to'g'ridan-to'g'ri kernel'dan
+ *                                     (task->files->fdt->fd[fd] -> dentry zanjiri)
  *
  *   sys_exit_<nom>  — syscall TUGAGANDA
- *       1) is_target()
- *       2) dbg() — natija: ret >= 0 muvaffaqiyat (fd, baytlar soni ...),
- *                         ret <  0 xato (-errno, masalan -2 = ENOENT)
+ *       inflight_ops dan ma'lumot olinadi, ret qo'shiladi va FILE_IO eventi
+ *       ring buffer'ga yuboriladi. ret >= 0 muvaffaqiyat (fd, baytlar soni ...),
+ *       ret < 0 xato (-errno, masalan -2 = ENOENT).
+ *
+ * Event ichidagi yo'llar: [path\0][target_path\0] (path_len, target_path_len
+ * '\0' ni o'z ichiga oladi).
+ *   target_path — ikkinchi yo'l: rename/link/symlink'da yangi nom,
+ *                 sendfile/splice/copy_file_range'da manba fayl,
+ *                 *xattr'da atribut nomi.
+ *   fd          — fd yoki dfd (bo'lmasa -1).
  *
  * Argumentlar: ctx->args[0], ctx->args[1], ... (prototipdagi tartibda).
  * Aniq maydonlarni ko'rish:
  *     sudo cat /sys/kernel/tracing/events/syscalls/sys_enter_<nom>/format
  *
- * Yozish formati haqida:
- *   - bpf_printk sakkizlik (%o) ni bilmaydi, shuning uchun mode hex'da:
- *     0644 = 0x1a4, 0755 = 0x1ed
- *   - dfd = -100 bu AT_FDCWD: "joriy papkaga nisbatan"
- *   - yo'llar DBG_PATH_LEN baytgacha qisqartiriladi (faqat debug uchun)
- *
  * Eslatma (LTS): ba'zi syscall'lar hamma joyda yo'q:
  *   - open, creat, mkdir, rename, unlink ... (eski nomlar) arm64'da yo'q
  *   - fchmodat2 (6.6+), setxattrat / removexattrat (6.13+) eski kernellarda yo'q
  * Loader bunday hook'larni ogohlantirish bilan o'tkazib yuboradi.
+ *
+ * fd bo'yicha filtr: fd ga tayanadigan hook'larda (read, write, close, ftruncate ...)
+ * faqat oddiy fayl (S_ISREG), papka (S_ISDIR) va symlink (S_ISLNK) o'tadi.
+ * Pipe, socket, qurilma va anonim inode'lar (eventfd, epoll, timerfd ...) tashlanadi.
+ *
+ * Cheklov: dirfd ga nisbatan yoki joriy papkaga nisbatan (nisbiy) yo'llar
+ * to'liq yo'lga aylantirilmaydi, jadvalga yozilganidek tushadi.
  */
 #include "common.bpf.h"
 
-/* Debug uchun yo'lning nechta baytini o'qiymiz.
-   eBPF stack'i atigi 512 bayt, ba'zi funksiyalarda ikkita yo'l bor. */
-#define DBG_PATH_LEN 128
+/* Eventga ketadigan bitta yo'lning eng katta uzunligi ('\0' bilan) */
+#define EV_PATH_MAX 1024
 
-/* User-space'dagi satrni (fayl yo'li, xattr nomi) buf ga o'qiydi */
-static __always_inline void read_user_str(char *buf, unsigned long user_ptr)
+/* Enter'da yig'iladigan ma'lumot. Kalit — tid. */
+struct file_op_ctx
 {
-    if (bpf_probe_read_user_str(buf, DBG_PATH_LEN, (const void *)user_ptr) < 0)
-        buf[0] = '\0'; /* NULL yoki o'qib bo'lmaydigan manzil */
+    FileTracepoint op; /* eventdagi op (SYS_EXIT_*) */
+    __s32 fd;
+    __u32 flags;
+    __u32 mode;
+    __u32 uid, gid;
+    __u64 offset;
+    __u64 length;
+    __u32 path_len;   /* '\0' bilan, 0 = yo'q */
+    __u32 target_len; /* '\0' bilan, 0 = yo'q */
+    char buf[2 * EV_PATH_MAX]; /* [path\0][target\0] ketma-ket */
+};
+
+struct
+{
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u32); /* tid */
+    __type(value, struct file_op_ctx);
+} inflight_ops SEC(".maps");
+
+/* Stack 512 baytdan oshmasligi uchun file_op_ctx ni avval shu yerda yig'amiz */
+struct
+{
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct file_op_ctx);
+} op_scratch SEC(".maps");
+
+/* Yo'lni dentry zanjiridan teskari tartibda yig'ish uchun vaqtinchalik bufer */
+#define PBUF_SZ   2048 /* PBUF_MASK + EV_PATH_MAX (kernel_str o'qishi) shu hajmga sig'ishi shart */
+#define PBUF_MASK 1023 /* yo'l shu yerdan (oxiridan) boshlab chapga qarab yoziladi */
+#define PATH_DEPTH 48
+
+struct fd_path_scratch
+{
+    char b[PBUF_SZ];
+};
+
+struct
+{
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct fd_path_scratch);
+} fd_path_scratch SEC(".maps");
+
+#define FMODE_S_IFMT  0170000
+#define FMODE_S_IFREG 0100000
+#define FMODE_S_IFDIR 0040000
+#define FMODE_S_IFLNK 0120000
+
+static __always_inline __u32 cur_pid(void)
+{
+    return (__u32)(bpf_get_current_pid_tgid() >> 32);
 }
+
+static __always_inline struct file_op_ctx *op_begin(FileTracepoint op)
+{
+    __u32 zero = 0;
+    struct file_op_ctx *c = bpf_map_lookup_elem(&op_scratch, &zero);
+    if (!c)
+        return (struct file_op_ctx *)0;
+
+    c->op = op;
+    c->fd = -1;
+    c->flags = 0;
+    c->mode = 0;
+    c->uid = 0;
+    c->gid = 0;
+    c->offset = 0;
+    c->length = 0;
+    c->path_len = 0;
+    c->target_len = 0;
+    return c;
+}
+
+/* Birinchi yo'l: user-space satridan */
+static __always_inline void op_path(struct file_op_ctx *c, unsigned long user_ptr)
+{
+    if (!user_ptr)
+        return;
+    long n = bpf_probe_read_user_str(c->buf, EV_PATH_MAX, (const void *)user_ptr);
+    c->path_len = n > 0 ? (__u32)n : 0;
+}
+
+/* Ikkinchi yo'l: user-space satridan (birinchi yo'l'dan keyin chaqiriladi) */
+static __always_inline void op_target(struct file_op_ctx *c, unsigned long user_ptr)
+{
+    if (!user_ptr)
+        return;
+    __u32 off = c->path_len;
+    if (off > EV_PATH_MAX)
+        off = EV_PATH_MAX;
+    long n = bpf_probe_read_user_str(c->buf + off, EV_PATH_MAX, (const void *)user_ptr);
+    c->target_len = n > 0 ? (__u32)n : 0;
+}
+
+/* Dentry zanjirini yurish holati */
+struct walk_state
+{
+    struct dentry *dentry;
+    struct mount *mnt;
+    __u32 pos; /* ps->b ichida yo'l boshlanadigan joy (o'ngdan chapga yoziladi) */
+};
+
+/* bpf_loop callback: bitta dentry (yo'lning bitta komponenti). 0 = davom, 1 = to'xta */
+static long walk_step(__u32 idx, void *data)
+{
+    struct walk_state *w = data;
+
+    __u32 zero = 0;
+    struct fd_path_scratch *ps = bpf_map_lookup_elem(&fd_path_scratch, &zero);
+    if (!ps)
+        return 1;
+
+    struct dentry *dentry = w->dentry;
+    struct dentry *parent = BPF_CORE_READ(dentry, d_parent);
+    if (dentry == parent) {
+        /* fayl tizimining ildizi: mount nuqtasi bo'ylab yuqoriga ko'tarilamiz */
+        struct mount *mnt = w->mnt;
+        struct mount *mparent = BPF_CORE_READ(mnt, mnt_parent);
+        if (!mnt || mnt == mparent)
+            return 1;
+        w->dentry = BPF_CORE_READ(mnt, mnt_mountpoint);
+        w->mnt = mparent;
+        return 0;
+    }
+
+    __u32 len = BPF_CORE_READ(dentry, d_name.len);
+    const unsigned char *nm = BPF_CORE_READ(dentry, d_name.name);
+    if (len > 255)
+        len = 255;
+
+    __u32 pos = w->pos & PBUF_MASK;
+    if (pos < len + 1)
+        return 1;
+
+    /* barrier_var: clang `& PBUF_MASK` ni "keraksiz" deb o'chirib yubormasligi uchun
+       (verifier ofsetning 0..511 ekanini faqat shu maskadan biladi) */
+    pos -= len;
+    barrier_var(pos);
+    bpf_probe_read_kernel(&ps->b[pos & PBUF_MASK], len, nm);
+    pos -= 1;
+    barrier_var(pos);
+    ps->b[pos & PBUF_MASK] = '/';
+
+    w->pos = pos;
+    w->dentry = parent;
+    return 0;
+}
+
+/*
+ * fd ni kernel'dan yo'lga aylantiradi: task->files->fdt->fd[fd] -> struct file.
+ *   Qaytaradi: > 0 — dst ga yozilgan yo'l uzunligi ('\0' bilan)
+ *              0   — fd topilmadi yoki fayl turi mos emas (filtr)
+ * dst kamida EV_PATH_MAX bayt bo'lishi kerak.
+ */
+static __always_inline long fd_resolve(__s32 fd, char *dst)
+{
+    if (fd < 0)
+        return 0;
+
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct files_struct *files = BPF_CORE_READ(task, files);
+    struct fdtable *fdt = BPF_CORE_READ(files, fdt);
+    if (!fdt)
+        return 0;
+    if ((__u32)fd >= BPF_CORE_READ(fdt, max_fds))
+        return 0;
+
+    struct file **fda = BPF_CORE_READ(fdt, fd);
+    struct file *f = (struct file *)0;
+    if (bpf_probe_read_kernel(&f, sizeof(f), fda + fd) < 0 || !f)
+        return 0;
+
+    /* Fayl turi filtri */
+    __u32 mode = BPF_CORE_READ(f, f_inode, i_mode) & FMODE_S_IFMT;
+    if (mode != FMODE_S_IFREG && mode != FMODE_S_IFDIR && mode != FMODE_S_IFLNK)
+        return 0;
+
+    struct dentry *dentry = BPF_CORE_READ(f, f_path.dentry);
+    struct vfsmount *vfs = BPF_CORE_READ(f, f_path.mnt);
+
+    /* Anonim inode'lar (eventfd, epoll, timerfd ...) S_IFREG ko'rinishida bo'ladi.
+       Ularning dentry'si o'zining ota'si va nomi "[...]" bilan boshlanadi. */
+    if (mode == FMODE_S_IFREG && dentry == BPF_CORE_READ(dentry, d_parent)) {
+        const unsigned char *nm = BPF_CORE_READ(dentry, d_name.name);
+        unsigned char c0 = 0;
+        bpf_probe_read_kernel(&c0, sizeof(c0), nm);
+        if (c0 == '[')
+            return 0;
+    }
+
+    __u32 zero = 0;
+    struct fd_path_scratch *ps = bpf_map_lookup_elem(&fd_path_scratch, &zero);
+    if (!ps)
+        return 0;
+
+    /* struct mount ichidagi `mnt` (vfsmount) dan struct mount ga qaytish */
+    struct walk_state w = {
+        .dentry = dentry,
+        .mnt = (struct mount *)((char *)vfs - bpf_core_field_offset(struct mount, mnt)),
+        .pos = PBUF_MASK,
+    };
+    ps->b[PBUF_MASK] = '\0';
+
+    /* bpf_loop: tsikl tanasi verifier'ga bir marta tekshiriladi (unroll qilinmaydi) */
+    bpf_loop(PATH_DEPTH, walk_step, &w, 0);
+
+    __u32 pos = w.pos & PBUF_MASK;
+    if (pos == PBUF_MASK) { /* ildiz papkaning o'zi */
+        pos -= 1;
+        ps->b[pos & PBUF_MASK] = '/';
+    }
+
+    return bpf_probe_read_kernel_str(dst, EV_PATH_MAX, &ps->b[pos & PBUF_MASK]);
+}
+
+/* Joriy tid ning to'liq bo'lmagan yozuvini o'chiradi (hook eventsiz tugaydi) */
+static __always_inline void op_drop(void)
+{
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+    bpf_map_delete_elem(&inflight_ops, &tid);
+}
+
+/* fd ni yozadi va birinchi yo'lni kernel'dan oladi.
+   false — fayl turi mos emas: hook eventsiz tugashi kerak. */
+static __always_inline bool op_fd_path(struct file_op_ctx *c, unsigned long fd)
+{
+    c->fd = (__s32)fd;
+    long n = fd_resolve(c->fd, c->buf);
+    if (n <= 0)
+        return false;
+    c->path_len = (__u32)n;
+    return true;
+}
+
+/* Ikkinchi yo'lni fd bo'yicha oladi (birinchi yo'l'dan keyin). Mos kelmasa — bo'sh qoladi. */
+static __always_inline void op_target_fd(struct file_op_ctx *c, unsigned long fd)
+{
+    __u32 off = c->path_len;
+    if (off > EV_PATH_MAX)
+        off = EV_PATH_MAX;
+    long n = fd_resolve((__s32)fd, c->buf + off);
+    c->target_len = n > 0 ? (__u32)n : 0;
+}
+
+static __always_inline void op_save(struct file_op_ctx *c)
+{
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+    bpf_map_update_elem(&inflight_ops, &tid, c, BPF_ANY);
+}
+
+static __always_inline void op_emit(FileTracepoint op, long ret)
+{
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+
+    struct file_op_ctx *c = bpf_map_lookup_elem(&inflight_ops, &tid);
+    if (!c)
+        return;
+
+    /* Boshqa syscall'ning eskirgan yozuvi (masalan, exit'ga yetmagan) bo'lsa — tashlaymiz */
+    if (c->op != op) {
+        bpf_map_delete_elem(&inflight_ops, &tid);
+        return;
+    }
+
+    /* Verifier uchun yuqori chegaralar */
+    __u32 plen = c->path_len;
+    __u32 tlen = c->target_len;
+    if (plen > EV_PATH_MAX)
+        plen = EV_PATH_MAX;
+    if (tlen > EV_PATH_MAX)
+        tlen = EV_PATH_MAX;
+    __u32 total = plen + tlen;
+
+    FILE_IO *evt;
+    if (total == 0) {
+        evt = bpf_ringbuf_reserve(&events, sizeof(FILE_IO), 0);
+        if (!evt)
+            goto out;
+    } else if (total <= 64) {
+        evt = bpf_ringbuf_reserve(&events, sizeof(FILE_IO) + 64, 0);
+        if (!evt)
+            goto out;
+        bpf_probe_read_kernel(evt->paths, total, c->buf);
+    } else if (total <= 128) {
+        evt = bpf_ringbuf_reserve(&events, sizeof(FILE_IO) + 128, 0);
+        if (!evt)
+            goto out;
+        bpf_probe_read_kernel(evt->paths, total, c->buf);
+    } else if (total <= 256) {
+        evt = bpf_ringbuf_reserve(&events, sizeof(FILE_IO) + 256, 0);
+        if (!evt)
+            goto out;
+        bpf_probe_read_kernel(evt->paths, total, c->buf);
+    } else if (total <= 512) {
+        evt = bpf_ringbuf_reserve(&events, sizeof(FILE_IO) + 512, 0);
+        if (!evt)
+            goto out;
+        bpf_probe_read_kernel(evt->paths, total, c->buf);
+    } else if (total <= 1024) {
+        evt = bpf_ringbuf_reserve(&events, sizeof(FILE_IO) + 1024, 0);
+        if (!evt)
+            goto out;
+        bpf_probe_read_kernel(evt->paths, total, c->buf);
+    } else {
+        evt = bpf_ringbuf_reserve(&events, sizeof(FILE_IO) + 2 * EV_PATH_MAX, 0);
+        if (!evt)
+            goto out;
+        bpf_probe_read_kernel(evt->paths, total, c->buf);
+    }
+
+    fill_hdr(&evt->hdr, EVENT_FILE_IO, sizeof(FILE_IO) + total);
+    fill_current_task_info(&evt->task);
+
+    /* Ring buffer xotirasi tozalanmagan: hamma maydonni yozamiz */
+    evt->op = c->op;
+    evt->ret = ret;
+    evt->fd = c->fd;
+    evt->flags = c->flags;
+    evt->mode = c->mode;
+    evt->uid = c->uid;
+    evt->gid = c->gid;
+    evt->offset = c->offset;
+    evt->length = c->length;
+    evt->path_len = plen;
+    evt->target_path_len = tlen;
+
+    bpf_ringbuf_submit(evt, 0);
+out:
+    bpf_map_delete_elem(&inflight_ops, &tid);
+}
+
+/*
+ * FILE_OP(nom, OP, ...) — sys_enter_<nom> va sys_exit_<nom> hook'larini hosil qiladi.
+ * `...` — enter'da bajariladigan buyruqlar; ularda `c` (file_op_ctx*) va `ctx` bor.
+ */
+#define FILE_OP(NAME, OP, ...)                                                \
+    SEC("tp/syscalls/sys_enter_" #NAME)                                       \
+    int handle_##NAME##_enter(struct trace_event_raw_sys_enter *ctx)          \
+    {                                                                         \
+        struct file_op_ctx *c = op_begin(OP);                                 \
+        if (!c)                                                               \
+            return 0;                                                         \
+        __VA_ARGS__                                                           \
+        op_save(c);                                                           \
+        return 0;                                                             \
+    }                                                                         \
+    SEC("tp/syscalls/sys_exit_" #NAME)                                        \
+    int handle_##NAME##_exit(struct trace_event_raw_sys_exit *ctx)            \
+    {                                                                         \
+        op_emit(OP, ctx->ret);                                                \
+        return 0;                                                             \
+    }
+
+/* stdin/stdout/stderr shovqinini tashlab ketish (read/write oilasi uchun) */
+#define SKIP_STD_FD(v)  if ((__s32)(v) <= 2) { op_drop(); return 0; }
+
 
 /* ===========================================================================
- * CREATE / OPEN — fayl/papka/link yaratish va ochish
+ * CREATE — fayl / papka / havola yaratish
  * ========================================================================= */
-
-/* openat(int dfd, const char *filename, int flags, umode_t mode) */
-// SEC("tp/syscalls/sys_enter_openat")
-// int handle_openat_enter(struct trace_event_raw_sys_enter *ctx)
-// {
-//     if (!is_target())
-//         return 0;
-
-//     char path[DBG_PATH_LEN];
-//     read_user_str(path, ctx->args[1]);
-//     dbg("openat enter: path=%s flags=0x%lx mode=0x%lx",
-//         path, (unsigned long)ctx->args[2], (unsigned long)ctx->args[3]);
-//     return 0;
-// }
-
-// SEC("tp/syscalls/sys_exit_openat")
-// int handle_openat_exit(struct trace_event_raw_sys_exit *ctx)
-// {
-//     if (!is_target())
-//         return 0;
-
-//     dbg("openat exit: ret=%ld", ctx->ret);
-//     return 0;
-// }
-
 /* open(const char *filename, int flags, umode_t mode) */
-SEC("tp/syscalls/sys_enter_open")
-int handle_open_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("open enter: path=%s flags=0x%lx mode=0x%lx",
-        path, (unsigned long)ctx->args[1], (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_open")
-int handle_open_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("open exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(open, SYS_EXIT_OPEN,
+    op_path(c, ctx->args[0]);
+    c->flags = (__u32)ctx->args[1];
+    c->mode = (__u32)ctx->args[2];)
+/* openat(int dfd, const char *filename, int flags, umode_t mode) */
+FILE_OP(openat, SYS_EXIT_OPENAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    c->flags = (__u32)ctx->args[2];
+    c->mode = (__u32)ctx->args[3];)
 /* openat2(int dfd, const char *filename, struct open_how *how, size_t usize) */
-SEC("tp/syscalls/sys_enter_openat2")
-int handle_openat2_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("openat2 enter: dfd=%d path=%s",
-        (int)ctx->args[0], path);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_openat2")
-int handle_openat2_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("openat2 exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(openat2, SYS_EXIT_OPENAT2,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    struct open_how how = {};
+    if (bpf_probe_read_user(&how, sizeof(how), (const void *)ctx->args[2]) == 0) {
+        c->flags = (__u32)how.flags;
+        c->mode = (__u32)how.mode;
+    })
 
 /* creat(const char *pathname, umode_t mode) */
-SEC("tp/syscalls/sys_enter_creat")
-int handle_creat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("creat enter: path=%s mode=0x%lx",
-        path, (unsigned long)ctx->args[1]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_creat")
-int handle_creat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("creat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(creat, SYS_EXIT_CREAT,
+    op_path(c, ctx->args[0]);
+    c->mode = (__u32)ctx->args[1];
+    c->flags = 0x241; /* O_WRONLY | O_CREAT | O_TRUNC */)
 /* mknod(const char *filename, umode_t mode, unsigned dev) */
-SEC("tp/syscalls/sys_enter_mknod")
-int handle_mknod_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("mknod enter: path=%s mode=0x%lx dev=0x%lx",
-        path, (unsigned long)ctx->args[1], (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_mknod")
-int handle_mknod_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("mknod exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(mknod, SYS_EXIT_MKNOD,
+    op_path(c, ctx->args[0]);
+    c->mode = (__u32)ctx->args[1];)
 /* mknodat(int dfd, const char *filename, umode_t mode, unsigned dev) */
-SEC("tp/syscalls/sys_enter_mknodat")
-int handle_mknodat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("mknodat enter: dfd=%d path=%s mode=0x%lx",
-        (int)ctx->args[0], path, (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_mknodat")
-int handle_mknodat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("mknodat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(mknodat, SYS_EXIT_MKNODAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    c->mode = (__u32)ctx->args[2];)
 /* mkdir(const char *pathname, umode_t mode) */
-SEC("tp/syscalls/sys_enter_mkdir")
-int handle_mkdir_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("mkdir enter: path=%s mode=0x%lx",
-        path, (unsigned long)ctx->args[1]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_mkdir")
-int handle_mkdir_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("mkdir exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(mkdir, SYS_EXIT_MKDIR,
+    op_path(c, ctx->args[0]);
+    c->mode = (__u32)ctx->args[1];)
 /* mkdirat(int dfd, const char *pathname, umode_t mode) */
-SEC("tp/syscalls/sys_enter_mkdirat")
-int handle_mkdirat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("mkdirat enter: dfd=%d path=%s mode=0x%lx",
-        (int)ctx->args[0], path, (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_mkdirat")
-int handle_mkdirat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("mkdirat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(mkdirat, SYS_EXIT_MKDIRAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    c->mode = (__u32)ctx->args[2];)
 /* link(const char *oldname, const char *newname) */
-SEC("tp/syscalls/sys_enter_link")
-int handle_link_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char old[DBG_PATH_LEN];
-    char new[DBG_PATH_LEN];
-    read_user_str(old, ctx->args[0]);
-    read_user_str(new, ctx->args[1]);
-    dbg("link enter: old=%s new=%s",
-        old, new);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_link")
-int handle_link_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("link exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(link, SYS_EXIT_LINK,
+    op_path(c, ctx->args[0]);
+    op_target(c, ctx->args[1]);)
 /* linkat(int olddfd, const char *oldname, int newdfd, const char *newname, int flags) */
-SEC("tp/syscalls/sys_enter_linkat")
-int handle_linkat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char old[DBG_PATH_LEN];
-    char new[DBG_PATH_LEN];
-    read_user_str(old, ctx->args[1]);
-    read_user_str(new, ctx->args[3]);
-    dbg("linkat enter: old=%s new=%s flags=0x%lx",
-        old, new, (unsigned long)ctx->args[4]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_linkat")
-int handle_linkat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("linkat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(linkat, SYS_EXIT_LINKAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    op_target(c, ctx->args[3]);
+    c->flags = (__u32)ctx->args[4];)
 /* symlink(const char *oldname, const char *newname) */
-SEC("tp/syscalls/sys_enter_symlink")
-int handle_symlink_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char target[DBG_PATH_LEN];
-    char link[DBG_PATH_LEN];
-    read_user_str(target, ctx->args[0]);
-    read_user_str(link, ctx->args[1]);
-    dbg("symlink enter: target=%s link=%s",
-        target, link);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_symlink")
-int handle_symlink_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("symlink exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(symlink, SYS_EXIT_SYMLINK,
+    op_path(c, ctx->args[0]);
+    op_target(c, ctx->args[1]);)
 /* symlinkat(const char *oldname, int newdfd, const char *newname) */
-SEC("tp/syscalls/sys_enter_symlinkat")
-int handle_symlinkat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char target[DBG_PATH_LEN];
-    char link[DBG_PATH_LEN];
-    read_user_str(target, ctx->args[0]);
-    read_user_str(link, ctx->args[2]);
-    dbg("symlinkat enter: target=%s dfd=%d link=%s",
-        target, (int)ctx->args[1], link);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_symlinkat")
-int handle_symlinkat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("symlinkat exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(symlinkat, SYS_EXIT_SYMLINKAT,
+    c->fd = (__s32)ctx->args[1];
+    op_path(c, ctx->args[0]);
+    op_target(c, ctx->args[2]);)
 
 /* ===========================================================================
- * READ — fayldan o'qish
+ * READ — fayldan o'qish (length: bayt soni; readv/preadv'da iovec soni)
  * ========================================================================= */
-
 /* read(unsigned int fd, char *buf, size_t count) */
-SEC("tp/syscalls/sys_enter_read")
-int handle_read_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("read enter: fd=%d count=%lu",
-        (int)ctx->args[0], (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_read")
-int handle_read_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("read exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(read, SYS_EXIT_READ,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];)
 /* pread64(unsigned int fd, char *buf, size_t count, loff_t pos) */
-SEC("tp/syscalls/sys_enter_pread64")
-int handle_pread64_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("pread64 enter: fd=%d count=%lu pos=%ld",
-        (int)ctx->args[0], (unsigned long)ctx->args[2], (long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_pread64")
-int handle_pread64_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("pread64 exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(pread64, SYS_EXIT_PREAD64,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];
+    c->offset = (__u64)ctx->args[3];)
 /* readv(unsigned long fd, const struct iovec *vec, unsigned long vlen) */
-SEC("tp/syscalls/sys_enter_readv")
-int handle_readv_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("readv enter: fd=%d vlen=%lu",
-        (int)ctx->args[0], (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_readv")
-int handle_readv_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("readv exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(readv, SYS_EXIT_READV,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];)
 /* preadv(unsigned long fd, const struct iovec *vec, unsigned long vlen, unsigned long pos_l, unsigned long pos_h) */
-SEC("tp/syscalls/sys_enter_preadv")
-int handle_preadv_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("preadv enter: fd=%d vlen=%lu pos=%ld",
-        (int)ctx->args[0], (unsigned long)ctx->args[2], (long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_preadv")
-int handle_preadv_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("preadv exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(preadv, SYS_EXIT_PREADV,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];
+    c->offset = (__u64)ctx->args[3];)
 /* preadv2(unsigned long fd, const struct iovec *vec, unsigned long vlen, unsigned long pos_l, unsigned long pos_h, rwf_t flags) */
-SEC("tp/syscalls/sys_enter_preadv2")
-int handle_preadv2_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("preadv2 enter: fd=%d vlen=%lu pos=%ld",
-        (int)ctx->args[0], (unsigned long)ctx->args[2], (long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_preadv2")
-int handle_preadv2_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("preadv2 exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(preadv2, SYS_EXIT_PREADV2,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];
+    c->offset = (__u64)ctx->args[3];
+    c->flags = (__u32)ctx->args[5];)
 
 /* ===========================================================================
  * UPDATE — faylga yozish va nusxalash
  * ========================================================================= */
-
 /* write(unsigned int fd, const char *buf, size_t count) */
-SEC("tp/syscalls/sys_enter_write")
-int handle_write_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("write enter: fd=%d count=%lu",
-        (int)ctx->args[0], (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_write")
-int handle_write_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("write exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(write, SYS_EXIT_WRITE,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];)
 /* pwrite64(unsigned int fd, const char *buf, size_t count, loff_t pos) */
-SEC("tp/syscalls/sys_enter_pwrite64")
-int handle_pwrite64_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("pwrite64 enter: fd=%d count=%lu pos=%ld",
-        (int)ctx->args[0], (unsigned long)ctx->args[2], (long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_pwrite64")
-int handle_pwrite64_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("pwrite64 exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(pwrite64, SYS_EXIT_PWRITE64,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];
+    c->offset = (__u64)ctx->args[3];)
 /* writev(unsigned long fd, const struct iovec *vec, unsigned long vlen) */
-SEC("tp/syscalls/sys_enter_writev")
-int handle_writev_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("writev enter: fd=%d vlen=%lu",
-        (int)ctx->args[0], (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_writev")
-int handle_writev_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("writev exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(writev, SYS_EXIT_WRITEV,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];)
 /* pwritev(unsigned long fd, const struct iovec *vec, unsigned long vlen, unsigned long pos_l, unsigned long pos_h) */
-SEC("tp/syscalls/sys_enter_pwritev")
-int handle_pwritev_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("pwritev enter: fd=%d vlen=%lu pos=%ld",
-        (int)ctx->args[0], (unsigned long)ctx->args[2], (long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_pwritev")
-int handle_pwritev_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("pwritev exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(pwritev, SYS_EXIT_PWRITEV,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];
+    c->offset = (__u64)ctx->args[3];)
 /* pwritev2(unsigned long fd, const struct iovec *vec, unsigned long vlen, unsigned long pos_l, unsigned long pos_h, rwf_t flags) */
-SEC("tp/syscalls/sys_enter_pwritev2")
-int handle_pwritev2_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("pwritev2 enter: fd=%d vlen=%lu pos=%ld",
-        (int)ctx->args[0], (unsigned long)ctx->args[2], (long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_pwritev2")
-int handle_pwritev2_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("pwritev2 exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(pwritev2, SYS_EXIT_PWRITEV2,
+    SKIP_STD_FD(ctx->args[0])
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[2];
+    c->offset = (__u64)ctx->args[3];
+    c->flags = (__u32)ctx->args[5];)
 /* sendfile64(int out_fd, int in_fd, loff_t *offset, size_t count) */
-SEC("tp/syscalls/sys_enter_sendfile64")
-int handle_sendfile64_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("sendfile64 enter: out_fd=%d in_fd=%d count=%lu",
-        (int)ctx->args[0], (int)ctx->args[1], (unsigned long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_sendfile64")
-int handle_sendfile64_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("sendfile64 exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(sendfile64, SYS_EXIT_SENDFILE64,
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    op_target_fd(c, ctx->args[1]);
+    c->length = (__u64)ctx->args[3];)
 /* splice(int fd_in, loff_t *off_in, int fd_out, loff_t *off_out, size_t len, unsigned int flags) */
-SEC("tp/syscalls/sys_enter_splice")
-int handle_splice_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("splice enter: fd_in=%d fd_out=%d len=%lu",
-        (int)ctx->args[0], (int)ctx->args[2], (unsigned long)ctx->args[4]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_splice")
-int handle_splice_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("splice exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(splice, SYS_EXIT_SPLICE,
+    if (!op_fd_path(c, ctx->args[2])) { op_drop(); return 0; }
+    op_target_fd(c, ctx->args[0]);
+    c->length = (__u64)ctx->args[4];
+    c->flags = (__u32)ctx->args[5];)
 /* copy_file_range(int fd_in, loff_t *off_in, int fd_out, loff_t *off_out, size_t len, unsigned int flags) */
-SEC("tp/syscalls/sys_enter_copy_file_range")
-int handle_copy_file_range_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("copy_file_range enter: fd_in=%d fd_out=%d len=%lu",
-        (int)ctx->args[0], (int)ctx->args[2], (unsigned long)ctx->args[4]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_copy_file_range")
-int handle_copy_file_range_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("copy_file_range exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(copy_file_range, SYS_EXIT_COPY_FILE_RANGE,
+    if (!op_fd_path(c, ctx->args[2])) { op_drop(); return 0; }
+    op_target_fd(c, ctx->args[0]);
+    c->length = (__u64)ctx->args[4];
+    c->flags = (__u32)ctx->args[5];)
 
 /* ===========================================================================
  * UPDATE — fayl o'lchamini o'zgartirish
  * ========================================================================= */
-
 /* truncate(const char *path, long length) */
-SEC("tp/syscalls/sys_enter_truncate")
-int handle_truncate_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("truncate enter: path=%s length=%ld",
-        path, (long)ctx->args[1]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_truncate")
-int handle_truncate_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("truncate exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(truncate, SYS_EXIT_TRUNCATE,
+    op_path(c, ctx->args[0]);
+    c->length = (__u64)ctx->args[1];)
 /* ftruncate(unsigned int fd, off_t length) */
-SEC("tp/syscalls/sys_enter_ftruncate")
-int handle_ftruncate_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("ftruncate enter: fd=%d length=%ld",
-        (int)ctx->args[0], (long)ctx->args[1]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_ftruncate")
-int handle_ftruncate_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("ftruncate exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(ftruncate, SYS_EXIT_FTRUNCATE,
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->length = (__u64)ctx->args[1];)
 /* fallocate(int fd, int mode, loff_t offset, loff_t len) */
-SEC("tp/syscalls/sys_enter_fallocate")
-int handle_fallocate_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fallocate enter: fd=%d offset=%ld len=%ld",
-        (int)ctx->args[0], (long)ctx->args[2], (long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_fallocate")
-int handle_fallocate_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fallocate exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(fallocate, SYS_EXIT_FALLOCATE,
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->mode = (__u32)ctx->args[1];
+    c->offset = (__u64)ctx->args[2];
+    c->length = (__u64)ctx->args[3];)
 
 /* ===========================================================================
- * UPDATE — nomini o'zgartirish / ko'chirish (FILE_IO dagi TargetFilePath shu yerda)
+ * UPDATE — nomini o'zgartirish
  * ========================================================================= */
-
 /* rename(const char *oldname, const char *newname) */
-SEC("tp/syscalls/sys_enter_rename")
-int handle_rename_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char old[DBG_PATH_LEN];
-    char new[DBG_PATH_LEN];
-    read_user_str(old, ctx->args[0]);
-    read_user_str(new, ctx->args[1]);
-    dbg("rename enter: old=%s new=%s",
-        old, new);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_rename")
-int handle_rename_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("rename exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(rename, SYS_EXIT_RENAME,
+    op_path(c, ctx->args[0]);
+    op_target(c, ctx->args[1]);)
 /* renameat(int olddfd, const char *oldname, int newdfd, const char *newname) */
-SEC("tp/syscalls/sys_enter_renameat")
-int handle_renameat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char old[DBG_PATH_LEN];
-    char new[DBG_PATH_LEN];
-    read_user_str(old, ctx->args[1]);
-    read_user_str(new, ctx->args[3]);
-    dbg("renameat enter: old=%s new=%s",
-        old, new);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_renameat")
-int handle_renameat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("renameat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(renameat, SYS_EXIT_RENAMEAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    op_target(c, ctx->args[3]);)
 /* renameat2(int olddfd, const char *oldname, int newdfd, const char *newname, unsigned int flags) */
-SEC("tp/syscalls/sys_enter_renameat2")
-int handle_renameat2_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char old[DBG_PATH_LEN];
-    char new[DBG_PATH_LEN];
-    read_user_str(old, ctx->args[1]);
-    read_user_str(new, ctx->args[3]);
-    dbg("renameat2 enter: old=%s new=%s flags=0x%lx",
-        old, new, (unsigned long)ctx->args[4]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_renameat2")
-int handle_renameat2_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("renameat2 exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(renameat2, SYS_EXIT_RENAMEAT2,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    op_target(c, ctx->args[3]);
+    c->flags = (__u32)ctx->args[4];)
 
 /* ===========================================================================
- * UPDATE — atributlar: ruxsatlar (chmod)
+ * UPDATE — ruxsat, egalik, vaqt
  * ========================================================================= */
-
 /* chmod(const char *filename, umode_t mode) */
-SEC("tp/syscalls/sys_enter_chmod")
-int handle_chmod_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("chmod enter: path=%s mode=0x%lx",
-        path, (unsigned long)ctx->args[1]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_chmod")
-int handle_chmod_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("chmod exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(chmod, SYS_EXIT_CHMOD,
+    op_path(c, ctx->args[0]);
+    c->mode = (__u32)ctx->args[1];)
 /* fchmod(unsigned int fd, umode_t mode) */
-SEC("tp/syscalls/sys_enter_fchmod")
-int handle_fchmod_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fchmod enter: fd=%d mode=0x%lx",
-        (int)ctx->args[0], (unsigned long)ctx->args[1]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_fchmod")
-int handle_fchmod_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fchmod exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(fchmod, SYS_EXIT_FCHMOD,
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->mode = (__u32)ctx->args[1];)
 /* fchmodat(int dfd, const char *filename, umode_t mode) */
-SEC("tp/syscalls/sys_enter_fchmodat")
-int handle_fchmodat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("fchmodat enter: dfd=%d path=%s mode=0x%lx",
-        (int)ctx->args[0], path, (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_fchmodat")
-int handle_fchmodat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fchmodat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(fchmodat, SYS_EXIT_FCHMODAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    c->mode = (__u32)ctx->args[2];)
 /* fchmodat2(int dfd, const char *filename, umode_t mode, unsigned int flags) */
-SEC("tp/syscalls/sys_enter_fchmodat2")
-int handle_fchmodat2_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("fchmodat2 enter: path=%s mode=0x%lx flags=0x%lx",
-        path, (unsigned long)ctx->args[2], (unsigned long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_fchmodat2")
-int handle_fchmodat2_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fchmodat2 exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
-/* ===========================================================================
- * UPDATE — atributlar: egasi (chown)
- * ========================================================================= */
-
+FILE_OP(fchmodat2, SYS_EXIT_FCHMODAT2,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    c->mode = (__u32)ctx->args[2];
+    c->flags = (__u32)ctx->args[3];)
 /* chown(const char *filename, uid_t user, gid_t group) */
-SEC("tp/syscalls/sys_enter_chown")
-int handle_chown_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("chown enter: path=%s uid=%u gid=%u",
-        path, (unsigned int)ctx->args[1], (unsigned int)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_chown")
-int handle_chown_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("chown exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(chown, SYS_EXIT_CHOWN,
+    op_path(c, ctx->args[0]);
+    c->uid = (__u32)ctx->args[1];
+    c->gid = (__u32)ctx->args[2];)
 /* fchown(unsigned int fd, uid_t user, gid_t group) */
-SEC("tp/syscalls/sys_enter_fchown")
-int handle_fchown_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fchown enter: fd=%d uid=%u gid=%u",
-        (int)ctx->args[0], (unsigned int)ctx->args[1], (unsigned int)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_fchown")
-int handle_fchown_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fchown exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(fchown, SYS_EXIT_FCHWON,
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    c->uid = (__u32)ctx->args[1];
+    c->gid = (__u32)ctx->args[2];)
 /* lchown(const char *filename, uid_t user, gid_t group) */
-SEC("tp/syscalls/sys_enter_lchown")
-int handle_lchown_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("lchown enter: path=%s uid=%u gid=%u",
-        path, (unsigned int)ctx->args[1], (unsigned int)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_lchown")
-int handle_lchown_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("lchown exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(lchown, SYS_EXIT_LCHOWN,
+    op_path(c, ctx->args[0]);
+    c->uid = (__u32)ctx->args[1];
+    c->gid = (__u32)ctx->args[2];)
 /* fchownat(int dfd, const char *filename, uid_t user, gid_t group, int flag) */
-SEC("tp/syscalls/sys_enter_fchownat")
-int handle_fchownat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("fchownat enter: path=%s uid=%u gid=%u",
-        path, (unsigned int)ctx->args[2], (unsigned int)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_fchownat")
-int handle_fchownat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fchownat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
-/* ===========================================================================
- * UPDATE — atributlar: vaqt belgilari
- * ========================================================================= */
-
+FILE_OP(fchownat, SYS_EXIT_FCHOWNAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    c->uid = (__u32)ctx->args[2];
+    c->gid = (__u32)ctx->args[3];
+    c->flags = (__u32)ctx->args[4];)
 /* utime(char *filename, struct utimbuf *times) */
-SEC("tp/syscalls/sys_enter_utime")
-int handle_utime_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("utime enter: path=%s",
-        path);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_utime")
-int handle_utime_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("utime exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(utime, SYS_EXIT_UTIME,
+    op_path(c, ctx->args[0]);)
 /* utimes(char *filename, struct __kernel_old_timeval *utimes) */
-SEC("tp/syscalls/sys_enter_utimes")
-int handle_utimes_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("utimes enter: path=%s",
-        path);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_utimes")
-int handle_utimes_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("utimes exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(utimes, SYS_EXIT_UTIMES,
+    op_path(c, ctx->args[0]);)
 /* futimesat(int dfd, const char *filename, struct __kernel_old_timeval *utimes) */
-SEC("tp/syscalls/sys_enter_futimesat")
-int handle_futimesat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("futimesat enter: dfd=%d path=%s",
-        (int)ctx->args[0], path);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_futimesat")
-int handle_futimesat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("futimesat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(futimesat, SYS_EXIT_FUTIMESAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);)
 /* utimensat(int dfd, const char *filename, struct __kernel_timespec *utimes, int flags) */
-SEC("tp/syscalls/sys_enter_utimensat")
-int handle_utimensat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("utimensat enter: dfd=%d path=%s flags=0x%lx",
-        (int)ctx->args[0], path, (unsigned long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_utimensat")
-int handle_utimensat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("utimensat exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(utimensat, SYS_EXIT_UTIMENSAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    c->flags = (__u32)ctx->args[3];)
 
 /* ===========================================================================
- * UPDATE — atributlar: kengaytirilgan atributlar (xattr)
+ * UPDATE — kengaytirilgan atributlar (target_path = atribut nomi)
  * ========================================================================= */
-
 /* setxattr(const char *pathname, const char *name, const void *value, size_t size, int flags) */
-SEC("tp/syscalls/sys_enter_setxattr")
-int handle_setxattr_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    char name[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    read_user_str(name, ctx->args[1]);
-    dbg("setxattr enter: path=%s name=%s size=%lu",
-        path, name, (unsigned long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_setxattr")
-int handle_setxattr_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("setxattr exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(setxattr, SYS_EXIT_SETXATTR,
+    op_path(c, ctx->args[0]);
+    op_target(c, ctx->args[1]);
+    c->length = (__u64)ctx->args[3];
+    c->flags = (__u32)ctx->args[4];)
 /* lsetxattr(const char *pathname, const char *name, const void *value, size_t size, int flags) */
-SEC("tp/syscalls/sys_enter_lsetxattr")
-int handle_lsetxattr_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    char name[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    read_user_str(name, ctx->args[1]);
-    dbg("lsetxattr enter: path=%s name=%s size=%lu",
-        path, name, (unsigned long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_lsetxattr")
-int handle_lsetxattr_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("lsetxattr exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(lsetxattr, SYS_EXIT_LSETXATTR,
+    op_path(c, ctx->args[0]);
+    op_target(c, ctx->args[1]);
+    c->length = (__u64)ctx->args[3];
+    c->flags = (__u32)ctx->args[4];)
 /* fsetxattr(int fd, const char *name, const void *value, size_t size, int flags) */
-SEC("tp/syscalls/sys_enter_fsetxattr")
-int handle_fsetxattr_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char name[DBG_PATH_LEN];
-    read_user_str(name, ctx->args[1]);
-    dbg("fsetxattr enter: fd=%d name=%s size=%lu",
-        (int)ctx->args[0], name, (unsigned long)ctx->args[3]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_fsetxattr")
-int handle_fsetxattr_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fsetxattr exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(fsetxattr, SYS_EXIT_FSETXATTR,
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    op_target(c, ctx->args[1]);
+    c->length = (__u64)ctx->args[3];
+    c->flags = (__u32)ctx->args[4];)
 /* setxattrat(int dfd, const char *pathname, unsigned int at_flags, const char *name, const struct xattr_args *uargs, size_t usize) */
-SEC("tp/syscalls/sys_enter_setxattrat")
-int handle_setxattrat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    char name[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    read_user_str(name, ctx->args[3]);
-    dbg("setxattrat enter: dfd=%d path=%s name=%s",
-        (int)ctx->args[0], path, name);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_setxattrat")
-int handle_setxattrat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("setxattrat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(setxattrat, SYS_EXIT_SETXATTRAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    op_target(c, ctx->args[3]);
+    c->flags = (__u32)ctx->args[2];
+    c->length = (__u64)ctx->args[5];)
 /* removexattr(const char *pathname, const char *name) */
-SEC("tp/syscalls/sys_enter_removexattr")
-int handle_removexattr_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    char name[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    read_user_str(name, ctx->args[1]);
-    dbg("removexattr enter: path=%s name=%s",
-        path, name);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_removexattr")
-int handle_removexattr_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("removexattr exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(removexattr, SYS_EXIT_REMOVEXATTR,
+    op_path(c, ctx->args[0]);
+    op_target(c, ctx->args[1]);)
 /* lremovexattr(const char *pathname, const char *name) */
-SEC("tp/syscalls/sys_enter_lremovexattr")
-int handle_lremovexattr_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    char name[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    read_user_str(name, ctx->args[1]);
-    dbg("lremovexattr enter: path=%s name=%s",
-        path, name);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_lremovexattr")
-int handle_lremovexattr_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("lremovexattr exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(lremovexattr, SYS_EXIT_LREMOVEXATTR,
+    op_path(c, ctx->args[0]);
+    op_target(c, ctx->args[1]);)
 /* fremovexattr(int fd, const char *name) */
-SEC("tp/syscalls/sys_enter_fremovexattr")
-int handle_fremovexattr_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char name[DBG_PATH_LEN];
-    read_user_str(name, ctx->args[1]);
-    dbg("fremovexattr enter: fd=%d name=%s",
-        (int)ctx->args[0], name);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_fremovexattr")
-int handle_fremovexattr_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("fremovexattr exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(fremovexattr, SYS_EXIT_FREMOVEXATTR,
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; }
+    op_target(c, ctx->args[1]);)
 /* removexattrat(int dfd, const char *pathname, unsigned int at_flags, const char *name) */
-SEC("tp/syscalls/sys_enter_removexattrat")
-int handle_removexattrat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    char name[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    read_user_str(name, ctx->args[3]);
-    dbg("removexattrat enter: dfd=%d path=%s name=%s",
-        (int)ctx->args[0], path, name);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_removexattrat")
-int handle_removexattrat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("removexattrat exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(removexattrat, SYS_EXIT_REMOVEXATTRAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    op_target(c, ctx->args[3]);
+    c->flags = (__u32)ctx->args[2];)
 
 /* ===========================================================================
- * DELETE — fayl/papka o'chirish
+ * DELETE — o'chirish
  * ========================================================================= */
-
 /* unlink(const char *pathname) */
-SEC("tp/syscalls/sys_enter_unlink")
-int handle_unlink_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("unlink enter: path=%s",
-        path);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_unlink")
-int handle_unlink_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("unlink exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(unlink, SYS_EXIT_UNLINK,
+    op_path(c, ctx->args[0]);)
 /* unlinkat(int dfd, const char *pathname, int flag) */
-SEC("tp/syscalls/sys_enter_unlinkat")
-int handle_unlinkat_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[1]);
-    dbg("unlinkat enter: dfd=%d path=%s flags=0x%lx",
-        (int)ctx->args[0], path, (unsigned long)ctx->args[2]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_unlinkat")
-int handle_unlinkat_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("unlinkat exit: ret=%ld", ctx->ret);
-    return 0;
-}
-
+FILE_OP(unlinkat, SYS_EXIT_UNLINKAT,
+    c->fd = (__s32)ctx->args[0];
+    op_path(c, ctx->args[1]);
+    c->flags = (__u32)ctx->args[2];)
 /* rmdir(const char *pathname) */
-SEC("tp/syscalls/sys_enter_rmdir")
-int handle_rmdir_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    char path[DBG_PATH_LEN];
-    read_user_str(path, ctx->args[0]);
-    dbg("rmdir enter: path=%s",
-        path);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_rmdir")
-int handle_rmdir_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("rmdir exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(rmdir, SYS_EXIT_RMDIR,
+    op_path(c, ctx->args[0]);)
 
 /* ===========================================================================
- * Yordamchi — fd yopilishi (keyinchalik fd -> fayl yo'li jadvalini tozalash uchun)
+ * close — yo'l kernel'dan close'dan OLDIN (enter'da) olinadi
  * ========================================================================= */
 
 /* close(unsigned int fd) */
-SEC("tp/syscalls/sys_enter_close")
-int handle_close_enter(struct trace_event_raw_sys_enter *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("close enter: fd=%d",
-        (int)ctx->args[0]);
-    return 0;
-}
-
-SEC("tp/syscalls/sys_exit_close")
-int handle_close_exit(struct trace_event_raw_sys_exit *ctx)
-{
-    if (!is_target())
-        return 0;
-
-    dbg("close exit: ret=%ld", ctx->ret);
-    return 0;
-}
+FILE_OP(close, SYS_EXIT_CLOSE,
+    if (!op_fd_path(c, ctx->args[0])) { op_drop(); return 0; })

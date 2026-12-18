@@ -1,31 +1,23 @@
 {
+    "version": "2.0.0",
     "configurations": [
         {
-            "name": "C/C++: gcc build and debug active file",
+            "name": "Debug tracer (gdb via sudo)",
             "type": "cppdbg",
             "request": "launch",
-            "program": "${workspaceRoot}/build/${fileBasenameNoExtension}",
+            "program": "${workspaceFolder}/build/tracer",
             "args": [],
             "stopAtEntry": false,
-            "cwd": "${fileDirname}",
+            "cwd": "${workspaceFolder}/build",
             "environment": [],
             "externalConsole": false,
             "MIMode": "gdb",
+            "miDebuggerPath": "/usr/local/bin/gdb",
             "setupCommands": [
-                {
-                    "description": "Enable pretty-printing for gdb",
-                    "text": "-enable-pretty-printing",
-                    "ignoreFailures": true
-                },
-                {
-                    "description": "Set Disassembly Flavor to Intel",
-                    "text": "-gdb-set disassembly-flavor intel",
-                    "ignoreFailures": true
-                }
+                { "description": "Enable pretty-printing for gdb", "text": "-enable-pretty-printing", "ignoreFailures": true },
+                { "description": "Set Disassembly Flavor to Intel", "text": "-gdb-set disassembly-flavor intel", "ignoreFailures": true }
             ],
-            "preLaunchTask": "C/C++: gcc build active file",
-            "miDebuggerPath": "/usr/local/bin/gdb"
+            "preLaunchTask": "cmake build"
         }
-    ],
-    "version": "2.0.0"
+    ]
 }
