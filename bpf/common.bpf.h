@@ -2,9 +2,10 @@
  * common.bpf.h — barcha eBPF modullar uchun umumiy narsalar.
  *
  * Har bir bpf/<nom>.bpf.c fayli alohida eBPF obyektga (.bpf.o) kompilyatsiya
- * qilinadi va shu faylni include qiladi. Demak har bir modulning o'z
- * `events` ring buffer'i bo'ladi; user-space ularning hammasini bitta
- * joyda o'qiydi (src/loader.c ga qarang).
+ * qilinadi va shu faylni include qiladi. Demak har bir modulda
+ * `events` map'i e'lon qilinadi, lekin loader ularning hammasini BITTA
+ * umumiy ring buffer'ga ulaydi (bpf_map__reuse_fd, src/loader.c ga qarang).
+ * Shuning uchun `events` ning turi va hajmi barcha modullarda bir xil bo'lishi shart.
  */
 #ifndef COMMON_BPF_H
 #define COMMON_BPF_H
@@ -103,70 +104,6 @@ static __always_inline void fill_task_info(struct task_info *info, struct task_s
 static __always_inline void fill_current_task_info(struct task_info *info)
 {
     fill_task_info(info, (struct task_struct *)bpf_get_current_task());
-}
-
-/* ---------------------------------------------------------------------------
- * O'zgaruvchan uzunlikdagi satrli eventlar (struct path_event)
- *
- * Muammo: bpf_ringbuf_reserve() ga faqat o'zgarmas o'lcham berish mumkin,
- * stack esa atigi 512 bayt — 4 KB lik yo'lni u yerga sig'dirib bo'lmaydi.
- *
- * Yechim (3 qadam):
- *   1) path_event_begin()  — eventni katta vaqtinchalik buferda (scratch) yig'amiz
- *   2) bpf_probe_read_*_str() — satrni o'qiymiz, u HAQIQIY uzunlikni qaytaradi
- *   3) path_event_submit() — ring buffer'ga faqat kerakli baytlarni nusxalaymiz
- * ------------------------------------------------------------------------- */
-
-/* Vaqtinchalik bufer: path_event sarlavhasi + eng uzun yo'l uchun joy */
-struct path_event_buf {
-    __u8 data[sizeof(struct path_event) + MAX_PATH_LEN];
-};
-
-/*
- * PERCPU_ARRAY — har bir CPU uchun alohida nusxa. Bitta CPU'da bir vaqtda
- * faqat bitta eBPF dastur ishlaydi, shuning uchun bufer to'qnashmaydi.
- */
-struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, 1);
-    __type(key, __u32);
-    __type(value, struct path_event_buf);
-} path_scratch SEC(".maps");
-
-/* 1-qadam: bo'sh path_event'ni olib, sarlavha va task ma'lumotini to'ldiradi */
-static __always_inline struct path_event *path_event_begin(__u32 type)
-{
-    __u32 zero = 0;
-    struct path_event *e = bpf_map_lookup_elem(&path_scratch, &zero);
-    if (!e)
-        return NULL;
-
-    fill_hdr(&e->hdr, type, 0); /* o'lchamni submit paytida bilamiz */
-    fill_current_task_info(&e->task);
-    e->path_len = 0;
-    return e;
-}
-
-/*
- * 3-qadam: eventni ring buffer'ga jo'natadi.
- * `len` — bpf_probe_read_*_str() qaytargan qiymat ('\0' bilan uzunlik yoki xato).
- */
-static __always_inline void path_event_submit(struct path_event *e, long len)
-{
-    /* Xato bo'lsa (len < 0) yo'lsiz jo'natamiz.
-       Bu tekshiruvlar verifier uchun ham kerak: u `len` chegarada ekanini
-       ko'rmasa, dasturni yuklashga ruxsat bermaydi. */
-    if (len < 0)
-        len = 0;
-    if (len > MAX_PATH_LEN)
-        len = MAX_PATH_LEN;
-
-    e->path_len  = len;
-    e->hdr.size  = sizeof(*e) + len;
-
-    /* bpf_ringbuf_output() — reserve/submit'dan farqli, o'lchamni o'zgaruvchan
-       qilib berish mumkin. Evaziga ma'lumot bir marta nusxalanadi. */
-    bpf_ringbuf_output(&events, e, sizeof(*e) + len, 0);
 }
 
 #endif /* COMMON_BPF_H */

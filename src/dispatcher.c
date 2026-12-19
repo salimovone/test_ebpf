@@ -12,16 +12,13 @@
 struct handler_entry {
     event_handler_fn fn;       /* chaqiriladigan funksiya */
     size_t           min_size; /* event kamida shuncha bayt bo'lishi shart
-                                  (path_event uchun: satrsiz sarlavha qismi) */
+                                  (yo'lli eventlar uchun: satrsiz sarlavha qismi) */
 };
 
 /* Yangi event qo'shsangiz — shu jadvalga bitta qator qo'shing */
 static const struct handler_entry HANDLERS[EVENT_MAX] = {
-    // [EVENT_PROC_EXEC]    = { on_proc_exec,    sizeof(struct path_event) },
-    // [EVENT_PROC_EXIT]    = { on_proc_exit,    sizeof(struct task_event) },
-    // [EVENT_THREAD_START] = { on_thread_start, sizeof(struct task_event) },
-    // [EVENT_THREAD_EXIT]  = { on_thread_exit,  sizeof(struct task_event) },
-    // [EVENT_FILE_OPEN]    = { on_file_open,    sizeof(struct path_event) },
+    [EVENT_PROCESS]      = { on_process,      sizeof(struct process_event) },
+    [EVENT_THREAD]       = { on_thread,       sizeof(struct thread_event) },
     [EVENT_FILE_IO]      = { on_file_io,      sizeof(FILE_IO) },
 };
 

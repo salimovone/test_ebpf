@@ -1,6 +1,9 @@
 /*
  * thread.bpf.c — thread yaratilishi va tugashi.
  *
+ * Ikkalasi ham bitta EVENT_THREAD turida, `action` maydoni bilan farqlanadi
+ * (LIFECYCLE_START / LIFECYCLE_STOP).
+ *
  * Windows'dagi ThreadTraceData ga mos keladi.
  *
  * Linuxda process ham, thread ham kernel uchun bitta narsa — "task".
@@ -20,12 +23,13 @@ int BPF_PROG(handle_fork, struct task_struct *parent, struct task_struct *child)
     if (child->pid == child->tgid)
         return 0; /* bu yangi process (thread emas) — o'tkazib yuboramiz */
 
-    struct task_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    struct thread_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
     if (!e)
         return 0;
 
-    fill_hdr(&e->hdr, EVENT_THREAD_START, sizeof(*e));
+    fill_hdr(&e->hdr, EVENT_THREAD, sizeof(*e));
     fill_task_info(&e->task, child);
+    e->action    = LIFECYCLE_START;
     e->exit_code = 0;
 
     bpf_ringbuf_submit(e, 0);
@@ -43,12 +47,13 @@ int handle_thread_exit(void *ctx)
     if (pid == tid)
         return 0; /* asosiy thread = process exit, bu bizning ishimiz emas */
 
-    struct task_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    struct thread_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
     if (!e)
         return 0;
 
-    fill_hdr(&e->hdr, EVENT_THREAD_EXIT, sizeof(*e));
+    fill_hdr(&e->hdr, EVENT_THREAD, sizeof(*e));
     fill_task_info(&e->task, task);
+    e->action = LIFECYCLE_STOP;
     e->exit_code = BPF_CORE_READ(task, exit_code) >> 8;
 
     bpf_ringbuf_submit(e, 0);

@@ -29,6 +29,8 @@
 #define TASK_COMM_LEN 16   /* process nomi uzunligi (kernel bilan bir xil) */
 #define MAX_PATH_LEN  4096 /* yo'lning MAKSIMAL uzunligi (Linuxdagi PATH_MAX).
                               Bu faqat chegara: eventda haqiqiy uzunlik ketadi. */
+#define MAX_CMDLINE_LEN 4096 /* command line (argv) ning MAKSIMAL uzunligi; undan
+                                uzun bo'lsa oxiri kesib tashlanadi */
 
 /* Event turlari. Har bir yangi tur shu ro'yxatga qo'shiladi. */
 enum event_type {
@@ -40,11 +42,6 @@ enum event_type {
     EVENT_NETWORK_IO,
     EVENT_NETWORK_PACKET,
     EVENT_API_CALL,
-
-    EVENT_PROC_EXEC,     /* process yangi dastur ishga tushirdi  -> struct path_event */
-    EVENT_PROC_EXIT,     /* process tugadi                       -> struct task_event */
-    EVENT_THREAD_START,  /* yangi thread yaratildi               -> struct task_event */
-    EVENT_THREAD_EXIT,   /* thread tugadi                        -> struct task_event */
     EVENT_MAX            /* doim oxirida turadi: turlar soni */
 };
 
@@ -52,17 +49,6 @@ typedef enum {
     FILE_ACTION_DELETE = 0,
     FILE_ACTION_CREATE = 1,
 } file_action;
-
-// typedef struct {
-//     __u64 Offset; // windows driverda LONGLONG edi
-//     __u32 ProcessId; // ULONG
-//     __u32 Length; // ULONG
-//     file_action Action;
-//     __u32 FilePathLen;
-//     __u32 TargetFilePathLen;
-//     char Paths[];
-// } FILE_IO, * PFILE_IO;
-
 
 /*
 * Sozlamalar: user-space (loader) `cfg_map` ga yozadi, eBPF o'qiydi.
@@ -90,11 +76,21 @@ struct task_info {
     char  comm[TASK_COMM_LEN];  /* process nomi, masalan "bash" */
 };
 
-/* PROC_EXIT, THREAD_START, THREAD_EXIT uchun */
-struct task_event {
+/* EVENT_PROCESS va EVENT_THREAD: boshlanish yoki tugash */
+enum lifecycle_action {
+    LIFECYCLE_STOP  = 0,
+    LIFECYCLE_START = 1,
+};
+
+/*
+ * EVENT_THREAD — thread boshlandi yoki tugadi.
+ * `task` — o'sha thread haqida (task.tid = thread ID, task.pid = u tegishli process).
+ */
+struct thread_event {
     struct event_hdr hdr;
     struct task_info task;
-    __s32 exit_code;  /* faqat EXIT eventlarda ma'noli */
+    __u32 action;     /* enum lifecycle_action */
+    __s32 exit_code;  /* faqat STOP da ma'noli, START da 0 */
 };
 
 
@@ -115,22 +111,30 @@ typedef struct {
 } FILE_IO, * PFILE_IO;
 
 /*
- * PROC_EXEC va FILE_OPEN uchun: qo'shimcha ravishda fayl yo'li bor.
+ * EVENT_PROCESS — process boshlandi (START) yoki tugadi (STOP).
  *
- * `path` — o'lchamsiz massiv (flexible array member). Struct'ning o'zi
+ * START: `execve` muvaffaqiyatli bo'lganda yuboriladi, `path` — ishga
+ *        tushgan dastur fayli (masalan "/usr/bin/ls").
+ * STOP : process tugaganda yuboriladi, `exit_code` ma'noli, path_len = 0.
+ *
+ * `path` — o'lchamsiz massiv (flexible array member): struct'ning o'zi
  * faqat sarlavha qismini egallaydi, satr esa uning ortidan keladi:
  *
- *   [hdr][task][path_len = 12]["/usr/bin/ls\0"]
- *   |<---- sizeof(path_event) --->|<- path_len ->|
+ *   [hdr][task][action][exit_code][path_len = 12]["/usr/bin/ls\0"]
+ *   |<------- sizeof(process_event) ----------->|<-- path_len -->|
  *
- * Eventning to'liq o'lchami: sizeof(struct path_event) + path_len
+ * Eventning to'liq o'lchami: sizeof(struct process_event) + path_len
  * (u hdr.size da ham yozilgan bo'ladi).
  */
-struct path_event {
+struct process_event {
     struct event_hdr hdr;
     struct task_info task;
-    __u32 path_len;  /* path ichidagi bayt soni, '\0' bilan birga (0 = yo'l yo'q) */
-    char  path[];    /* masalan "/usr/bin/ls" */
+    __u32 is_start;     /* enum lifecycle_action */
+    __s32 exit_code;  /* faqat STOP da ma'noli, START da 0 */
+    __u32 path_len;   /* path ichidagi bayt soni, '\0' bilan birga (0 = yo'l yo'q) */
+    __u32 cmdline_len; /* command line baytlari (START da); argv elementlari '\0' bilan
+                          ajratilgan. 0 = yo'q */
+    char  path[];     /* [path\0][cmdline: arg0\0arg1\0...] */
 };
 
 #endif /* EVENTS_H */

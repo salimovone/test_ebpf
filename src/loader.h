@@ -11,7 +11,8 @@
 struct tracer {
     struct bpf_object  *objs[MAX_MODULES]; /* yuklangan modullar (.bpf.o) */
     int                 obj_count;
-    struct ring_buffer *rb;                /* barcha modullarning ring buffer'lari */
+    struct ring_buffer *rb;                /* hamma modullar uchun BITTA umumiy ring buffer */
+    int                 events_fd;         /* o'sha ring buffer map'ining fd'si (-1 = hali yo'q) */
 };
 
 /* Barcha modullarni yuklaydi. Har bir event uchun `on_event` chaqiriladi.

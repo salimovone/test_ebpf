@@ -5,7 +5,9 @@
  *   1) open   — .bpf.o faylni o'qish
  *   2) load   — kernelga yuklash (kernel "verifier" kodni tekshiradi)
  *   3) attach — dasturlarni tracepoint'larga ulash
- *   4) modulning `events` ring buffer'ini umumiy o'quvchiga qo'shish
+ *   4) ring buffer: faqat BIRINCHI modul `events` map'ini yaratadi; keyingilar
+ *      uni qayta ishlatadi (load'dan oldin bpf_map__reuse_fd), shunda hamma
+ *      modul bitta ring buffer'ga yozadi va user-space uni bir marta o'qiydi
  */
 #include "loader.h"
 #include "events.h" /* struct tracer_config */
@@ -69,7 +71,7 @@ static void clear_trace_buffer(void)
     fprintf(stderr, "[ogohlantirish] trace buferini tozalab bo'lmadi (root kerak?)\n");
 }
 
-/* Bitta modulni yuklab, ulab, ring buffer'ini qo'shadi */
+/* Bitta modulni yuklab, ulab, umumiy ring buffer'ga bog'laydi */
 static int load_module(struct tracer *t, const char *dir, const char *name,
                        ring_buffer_sample_fn on_event, __u32 target_pid)
 {
@@ -83,6 +85,19 @@ static int load_module(struct tracer *t, const char *dir, const char *name,
         return -1;
     }
     t->objs[t->obj_count++] = obj; /* tracer_close() keyin yopishi uchun */
+
+    /* 1.5) umumiy ring buffer: birinchi modul `events` ni o'zi yaratadi,
+           keyingilar shu map'ni (fd orqali) qayta ishlatadi. Bu load'dan
+           OLDIN qilinadi; map turi va hajmi mos bo'lishi shart (common.bpf.h). */
+    struct bpf_map *map = bpf_object__find_map_by_name(obj, "events");
+    if (!map) {
+        fprintf(stderr, "[xato] %s ichida 'events' map yo'q\n", name);
+        return -1;
+    }
+    if (t->events_fd >= 0 && bpf_map__reuse_fd(map, t->events_fd) < 0) {
+        fprintf(stderr, "[xato] %s: umumiy 'events' ring buffer'ga ulab bo'lmadi\n", name);
+        return -1;
+    }
 
     /* 2) load */
     if (bpf_object__load(obj) != 0) {
@@ -123,21 +138,16 @@ static int load_module(struct tracer *t, const char *dir, const char *name,
         return -1;
     }
 
-    /* 4) ring buffer */
-    struct bpf_map *map = bpf_object__find_map_by_name(obj, "events");
-    if (!map) {
-        fprintf(stderr, "[xato] %s ichida 'events' map yo'q\n", name);
-        return -1;
+    /* 4) ring buffer: o'quvchi faqat birinchi modulda yaratiladi */
+    if (t->events_fd < 0) {
+        int fd = bpf_map__fd(map);
+        t->rb = ring_buffer__new(fd, on_event, NULL, NULL);
+        if (!t->rb) {
+            fprintf(stderr, "[xato] ring buffer yaratib bo'lmadi\n");
+            return -1;
+        }
+        t->events_fd = fd;
     }
-
-    int fd = bpf_map__fd(map);
-    if (!t->rb)
-        t->rb = ring_buffer__new(fd, on_event, NULL, NULL);   /* birinchi modul */
-    else if (ring_buffer__add(t->rb, fd, on_event, NULL) != 0) /* qolganlari */
-        return -1;
-
-    if (!t->rb)
-        return -1;
 
     printf("[ok] %s yuklandi (%d ta hook ulandi, %d ta o'tkazib yuborildi)\n",
            name, attached, skipped);
@@ -147,6 +157,7 @@ static int load_module(struct tracer *t, const char *dir, const char *name,
 int tracer_open(struct tracer *t, ring_buffer_sample_fn on_event, __u32 target_pid)
 {
     memset(t, 0, sizeof(*t));
+    t->events_fd = -1;
 
     /* Yangi hook'lar ulanishidan OLDIN eski loglarni o'chiramiz */
     clear_trace_buffer();
